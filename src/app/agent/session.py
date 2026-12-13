@@ -1,303 +1,232 @@
-tate.value})
-                    if self.state is State.SPEAKING:
-                        await self._maybe_barge_in()
+"""The live call: a hard-real-time STT -> LLM -> TTS loop with barge-in.
 
-                elif ev.kind == "speech_end":
-                    self._pending_end_of_speech = time.perf_counter()
-                    # If the bot is still talking, this turn is queued behind its
-                    # own playback and cannot meet the budget. Record that.
-                    self._pending_overlapped = self.state in (State.SPEAKING, State.THINKING)
-                    step("stt.speech_end", self.call_id, overlapped=self._pending_overlapped)
-                    await self.emit("vad", {"signal": "END_SPEECH", "state": self.state.value})
+State machine (see docs/architecture.md):
 
-                elif ev.kind == "transcript":
-                    timing = TurnTiming(
-                        end_of_speech=self._pending_end_of_speech,
-                        stt_final=time.perf_counter(),
-                        overlapped=self._pending_overlapped,
-                    )
-                    self._pending_end_of_speech = None
-                    step("stt.transcript", self.call_id, text=ev.text,
-                         language=ev.language, confidence=ev.language_confidence)
-                    await self.emit("transcript", {
-                        "speaker": "BORROWER", "text": ev.text,
-                        "language": ev.language, "confidence": ev.language_confidence,
-                    })
-                    asyncio.create_task(self._on_final_transcript(ev, timing))
+    Listening --(END_SPEECH from Saaras)--> Thinking
+    Thinking  --(first TTS audio)-------->  Speaking
+    Speaking  --(START_SPEECH while bot talks)--> Interrupted --> Listening
+    Speaking  --(playback complete)-------> Listening
 
-                elif ev.kind == "error":
-                    step("error", self.call_id, source="stt", detail=ev.detail)
-                    await self.emit("error", {"source": "stt", "detail": ev.detail})
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001
-            logger.exception("STT consumer died")
-            step("error", self.call_id, source="stt_consumer")
+Two rules make it feel human:
 
-    async def _maybe_barge_in(self) -> None:
-        """Interrupt the bot — but only for real speech, not backchannel.
+1. **Never wait for a whole turn.** LLM tokens are aggregated into sentences and
+   sentence 1 is synthesised while the model is still writing sentence 2. This is
+   what turns a ~2.5 s sum-of-stages into ~0.8 s of felt latency.
+2. **Cancel instantly on barge-in.** One ``asyncio.Event`` is checked by the LLM
+   consumer, the TTS socket reader and the audio sink, so a caller interruption
+   stops the bot within a frame or two.
 
-        Saaras' own ``min_speech_frames`` already filters very short blips; this
-        adds a wall-clock guard so a cough or a "haan" while the bot is
-        mid-sentence does not truncate a compliance disclosure.
-        """
-        await asyncio.sleep(settings.barge_in_min_speech_ms / 1000.0)
-        if self.state is not State.SPEAKING:
-            return
-        self._cancel.set()
-        self.state = State.INTERRUPTED
-        step("agent.barge_in", self.call_id, after_ms=settings.barge_in_min_speech_ms)
-        # The client must drop already-buffered audio, or the bot keeps talking
-        # from the browser's buffer after we have stopped sending.
-        await self.emit("barge_in", {"flush_audio": True})
-        self.state = State.LISTENING
+Every stage transition is timed and emitted through ``steplog`` and to the client,
+which is what the on-screen latency HUD and the presentation walkthrough read.
+"""
 
-    async def _on_final_transcript(self, ev: Any, timing: TurnTiming) -> None:
-        """One caller utterance -> one bot turn."""
-        text = (ev.text or "").strip()
-        if not text or self.state is State.ENDED:
-            return
+from __future__ import annotations
 
-        stt_ms = timing.as_dict().get("stt_finalisation_ms")
-        with session_scope() as s:
-            call = get_call(s, self.call_id)
-            if call is not None:
-                add_turn(
-                    s, call, speaker=Speaker.BORROWER, text=text,
-                    language=ev.language, language_confidence=ev.language_confidence,
-                    latency_ms={"stt_finalisation_ms": stt_ms} if stt_ms else {},
-                )
+import asyncio
+import contextlib
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from enum import Enum
+from typing import Any, Awaitable, Callable
 
-        # Confidence gating: never act on a hypothesis we do not trust.
-        if ev.language_confidence is not None and ev.language_confidence < settings.stt_min_language_confidence:
-            step("guardrail.check", self.call_id, kind="low_confidence",
-                 confidence=ev.language_confidence)
-            await self._say(reprompt_line(self.language or "hi-IN"), record=True)
-            return
+from app.agent.guardrails import (
+    compliance_score,
+    compliance_summary,
+    precall_check,
+    screen_utterance,
+)
+from app.agent.prompt import (
+    CLOSING_EN,
+    CLOSING_NATIVE,
+    DISCLOSURE_EN,
+    DISCLOSURE_NATIVE,
+    build_system_prompt,
+    opening_line,
+    reprompt_line,
+)
+from app.agent.salvage import looks_like_tool_call, salvage
+from app.agent.sentence import SentenceAggregator, split_sentences, strip_for_speech
+from app.agent.tools import ALL_TOOLS
+from app.config import settings
+from app.db.base import session_scope
+from app.db.models import Channel, Disposition, Speaker
+from app.db.repo import (
+    add_audit,
+    add_compliance_event,
+    add_event,
+    add_turn,
+    call_transcript,
+    create_call,
+    finalise_call,
+    get_borrower,
+    get_call,
+)
+from app.orchestrator.executor import execute as execute_tool
+from app.sarvam import tts as tts_api
+from app.sarvam.chat import stream_chat
+from app.sarvam.stt import StreamingSTT
+from app.sarvam.translate import translate_cached
+from app.sarvam.voices import DEFAULT_LANGUAGE, tts_language_for, voice_for
+from app.steplog import step
 
-        # Mid-call language switch: the list said Hindi, they answered in Tamil.
-        if ev.language:
-            await self._consider_language_switch(ev.language, ev.language_confidence)
+logger = logging.getLogger("emi.session")
 
-        # Buffer this fragment and restart the quiet timer. The turn only runs
-        # once the caller has actually stopped adding to the utterance.
-        self._utterance_parts.append(text)
-        if self._utterance_timing is None:
-            self._utterance_timing = timing
-        else:
-            # The caller stopped speaking at the *last* fragment, so that is the
-            # instant the response clock should run from.
-            self._utterance_timing.end_of_speech = timing.end_of_speech
-            self._utterance_timing.stt_final = timing.stt_final
-            self._utterance_timing.overlapped |= timing.overlapped
+# Emit to the client: (event_name, payload)
+Emit = Callable[[str, dict[str, Any]], Awaitable[None]]
 
-        if self._utterance_task is not None and not self._utterance_task.done():
-            self._utterance_task.cancel()
-        self._utterance_task = asyncio.create_task(self._flush_utterance())
+# Language-switch hysteresis (see _consider_language_switch).
+LANGUAGE_SWITCH_VOTES = 2
+# English needs more agreement than an Indic switch, because English words
+# inside Hindi speech are normal code-mixing rather than a change of language.
+ENGLISH_SWITCH_VOTES = 2
+LANGUAGE_SWITCH_MIN_CONFIDENCE = 0.75
 
-    async def _flush_utterance(self) -> None:
-        """Run one turn for the whole coalesced utterance."""
-        try:
-            await asyncio.sleep(settings.stt_coalesce_ms / 1000.0)
-        except asyncio.CancelledError:
-            return   # another fragment arrived; that task will flush instead
+# Hard ceiling on bot turns: a call this long is not converging.
+MAX_BOT_TURNS = 14
+# Tool -> narration -> tool rounds allowed per turn (see _dispatch_tools).
+MAX_TOOL_ROUNDS = 3
 
-        parts, self._utterance_parts = self._utterance_parts, []
-        timing, self._utterance_timing = self._utterance_timing, None
-        if not parts or timing is None or self.state is State.ENDED:
-            return
+# Repeat suppression (see _is_repeat).
+REPEAT_MIN_CHARS = 12              # shorter lines ("haan ji") may legitimately repeat
+REPEAT_SIMILARITY = 0.85           # SequenceMatcher ratio treated as "the same line"
+REPEAT_SUBSTRING_MIN_CHARS = 24    # containment check only for substantive lines
+MAX_REPEATS_BEFORE_CLOSE = 3       # the model is looping: close the call politely
 
-        text = " ".join(parts).strip()
-        step("stt.transcript", self.call_id, coalesced=len(parts), text=text)
+# Spoken claim that the payment link was sent (see _honour_link_promise).
+# Romanised Hindi, Devanagari and English, as the prompt produces all three.
+_LINK_NOUN = re.compile(r"\blink\b|लिंक", re.IGNORECASE)
+_SEND_CLAIM = re.compile(
+    r"\b(sent|have sent|has been sent|bhej (diya|di|diye|diya hai|di hai)|bheja (hai|gaya)|send kar (diya|di))\b"
+    r"|भेज दिया|भेज दी|भेजा गया|भेजा है",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?।])\s+")
+QUESTION_MARKS = ("?", "？")
 
-        # A turn that has to queue behind an in-flight turn cannot meet the
-        # response budget; record that rather than blaming the pipeline.
-        contended = self._turn_lock.locked()
-        async with self._turn_lock:
-            # The controllable clock starts here; everything before was wait.
-            timing.turn_admitted = time.perf_counter()
-            timing.overlapped = timing.overlapped or contended
-            await self._run_llm_turn(text, timing)
 
-    async def _consider_language_switch(self, detected: str, confidence: float | None) -> None:
-        """Switch language only on real evidence, not on code-mixing.
+class State(str, Enum):
+    IDLE = "Idle"
+    LISTENING = "Listening"
+    THINKING = "Thinking"
+    SPEAKING = "Speaking"
+    INTERRUPTED = "Interrupted"
+    ENDED = "Ended"
 
-        Indian borrowers code-mix constantly — "WhatsApp-la anuppunga" is Tamil
-        with an English noun, and Saaras will sometimes label that fragment
-        ``en-IN``. Switching on it makes the bot answer a Tamil speaker in
-        English, which is worse than not switching at all.
 
-        So: English detected during a call already running in an Indic language
-        is treated as code-mixing and ignored, and any other switch needs two
-        consecutive consistent detections plus reasonable confidence.
-        """
-        target = tts_language_for(detected)
-        current = self.language or DEFAULT_LANGUAGE
-        if target == current:
-            self._language_votes.clear()
-            return
+class CallBlocked(RuntimeError):
+    """Pre-call compliance gate refused the call."""
 
-        # English inside an Indic conversation is USUALLY code-mixing - a Hinglish
-        # speaker says "payment" and "due date" without changing language - so it
-        # needs more evidence than any other switch. It used to be ignored outright,
-        # which meant a borrower who genuinely switched to English was answered in
-        # Hindi forever, however many times they tried. Observed on a live call:
-        # five consecutive English turns, five Hindi replies.
-        english_switch = target == "en-IN" and not current.startswith("en")
-        votes_needed = ENGLISH_SWITCH_VOTES if english_switch else LANGUAGE_SWITCH_VOTES
+    def __init__(self, reasons: list[tuple[str, str]]) -> None:
+        super().__init__("; ".join(r for r, _ in reasons))
+        self.reasons = reasons
 
-        if confidence is not None and confidence < LANGUAGE_SWITCH_MIN_CONFIDENCE:
-            step("guardrail.check", self.call_id, kind="language_switch_low_confidence",
-                 detected=detected, confidence=confidence)
-            return
 
-        self._language_votes.append(target)
-        if len(self._language_votes) < votes_needed:
-            step("guardrail.check", self.call_id, kind="language_switch_pending",
-                 detected=target, votes=len(self._language_votes), needed=votes_needed)
-            return
-        if len(set(self._language_votes[-votes_needed:])) > 1:
-            return   # detections disagree; keep listening
+@dataclass
+class TurnTiming:
+    """Per-turn latency, against the ~800 ms budget in docs/architecture.md.
 
-        self._language_votes.clear()
-        await self._switch_language(target)
+    One instance per turn, created when the caller's utterance is finalised and
+    threaded through that turn only. It must not be shared session state: turns
+    serialise on ``_turn_lock``, so a shared clock would record the *previous*
+    turn's playback as this turn's latency.
+    """
 
-    async def _switch_language(self, detected: str) -> None:
-        target = tts_language_for(detected)
-        if target == self.language:
-            return
-        previous, self.language = self.language, target
-        step("llm.request", self.call_id, language_switch=f"{previous}->{target}")
-        if self._tts is not None:
-            await self._tts.switch_language(target)
-        with session_scope() as s:
-            add_event(s, self.call_id, "language.switched", {"from": previous, "to": target})
-        await self.emit("language_switched", {"from": previous, "to": target,
-                                              "voice": voice_for(target)})
+    end_of_speech: float | None = None
+    stt_final: float | None = None
+    turn_admitted: float | None = None      # lock acquired, work actually starts
+    llm_request: float | None = None
+    llm_first_token: float | None = None
+    tts_request: float | None = None
+    tts_first_audio: float | None = None
+    # True when the caller finished speaking while the bot was still talking.
+    # Such a turn cannot meet the budget by definition — it is queued behind the
+    # bot's own playback — so it is reported but excluded from the p50/p95.
+    overlapped: bool = False
 
-    # --- the LLM -> TTS turn -------------------------------------------------
-    async def _run_llm_turn(self, user_text: str, timing: TurnTiming) -> None:
-        """Stream a reply, speaking each sentence as it completes."""
-        self._cancel = asyncio.Event()   # fresh cancellation scope per turn
-        self.state = State.THINKING
-        self.messages.append({"role": "user", "content": user_text})
+    def as_dict(self) -> dict[str, float | bool]:
+        out: dict[str, float | bool] = {}
 
-        timing.llm_request = time.perf_counter()
-        step("llm.request", self.call_id, turns=len(self.messages))
-        await self.emit("state", {"state": self.state.value})
+        def ms(a: float | None, b: float | None) -> float | None:
+            return round((b - a) * 1000, 1) if a and b else None
 
-        aggregator = SentenceAggregator()
-        spoken: list[str] = []
-        tool_calls: list[Any] = []
-        # Sentences that were JSON rather than speech; parsed after the stream.
-        leaked: list[str] = []
-
-        async def handle(sentence: str) -> None:
-            """Speak a sentence, unless it is actually a leaked tool call."""
-            if looks_like_tool_call(sentence):
-                leaked.append(sentence)
-                step("guardrail.check", self.call_id, kind="tool_call_leaked_to_speech",
-                     suppressed=sentence[:80])
-                return
-            spoken.append(sentence)
-            await self._speak_sentence(sentence, timing)
-
-        try:
-            async for delta in stream_chat(self.messages, tools=ALL_TOOLS):
-                if self._cancel.is_set():
-                    break
-
-                if delta.content:
-                    if timing.llm_first_token is None:
-                        timing.llm_first_token = time.perf_counter()
-                        step("llm.first_token", self.call_id,
-                             ms=timing.as_dict().get("llm_ttft_ms"))
-                    for sentence in aggregator.push(delta.content):
-                        await handle(sentence)
-                        if self._cancel.is_set():
-                            break
-
-                if delta.tool_calls:
-                    tool_calls.extend(delta.tool_calls)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("LLM turn failed")
-            step("error", self.call_id, source="llm", detail=str(exc))
-            # Degrade to a safe scripted line rather than dead air.
-            await self._speak_sentence(reprompt_line(self.language or "hi-IN"), timing)
-
-        if not self._cancel.is_set():
-            tail = aggregator.flush()
-            if tail:
-                await handle(tail)
-
-        # Recover any tool call the model wrote into content instead of the
-        # tool_calls field, so a captured PTP is not silently lost.
-        if leaked and not tool_calls:
-            recovered = salvage(" ".join(leaked), default_loan_id=self.loan_id)
-            if recovered:
-                step("llm.tool_call", self.call_id, salvaged=True,
-                     tools=[c.name for c in recovered])
-                await self.emit("tool_salvaged", {"tools": [c.name for c in recovered]})
-                tool_calls.extend(recovered)
-        elif leaked:
-            step("guardrail.check", self.call_id, kind="tool_call_text_discarded",
-                 chars=sum(len(s) for s in leaked))
-
-        reply = " ".join(spoken).strip()
-        timings = timing.as_dict()
-        if reply:
-            self.messages.append({"role": "assistant", "content": reply})
-            self.bot_lines.append(reply)
-            with session_scope() as s:
-                call = get_call(s, self.call_id)
-                if call is not None:
-                    add_turn(s, call, speaker=Speaker.BOT, text=reply,
-                             language=self.language, latency_ms=timings,
-                             barged_in=self._cancel.is_set())
-            if timings:
-                self.turn_latencies.append(timings)
-                await self.emit("latency", timings)
-
-        if tool_calls:
-            await self._dispatch_tools(tool_calls, timing)
-
-        if reply:
-            await self._honour_link_promise(reply)
-
-        # Hard ceiling: a conversation this long is not going to converge, and
-        # letting it run is exactly the runaway loop borrowers complain about.
-        if not self._hangup_requested and len(self.bot_lines) >= MAX_BOT_TURNS:
-            step("guardrail.check", self.call_id, kind="max_turns_reached",
-                 turns=len(self.bot_lines))
-            self._hangup_requested = True
-            self._forced_close = True
-
-        if self._hangup_requested and self.state is not State.ENDED:
-            await self._hangup()
-            return
-
-        if self.state is not State.ENDED:
-            self.state = State.LISTENING
-            await self.emit("state", {"state": self.state.value})
-
-    async def _honour_link_promise(self, reply: str) -> None:
-        """Make good on a spoken claim that the payment link was sent.
-
-        Idempotency in the executor means a correctly-behaving model that already
-        called the tool is not double-charged or double-messaged; this only fires
-        when the claim was made and nothing was actually sent.
-        """
-        if self._link_sent or self.state is State.ENDED:
-            return
-        # Per sentence, and questions do not count: an offer awaiting an
-        # answer is not a statement that anything was sent.
-        if not any(
-            _LINK_NOUN.search(part) and _SEND_CLAIM.search(part)
-            for part in _SENTENCE_SPLIT.split(reply)
-            if not part.strip().endswith(QUESTION_MARKS)
+        for key, value in (
+            ("stt_finalisation_ms", ms(self.end_of_speech, self.stt_final)),
+            ("queue_wait_ms", ms(self.stt_final, self.turn_admitted)),
+            ("llm_ttft_ms", ms(self.llm_request, self.llm_first_token)),
+            ("tts_ttfa_ms", ms(self.tts_request, self.tts_first_audio)),
+            # What the pipeline itself costs, excluding queue wait: the number we
+            # can actually engineer.
+            ("pipeline_ms", ms(self.turn_admitted, self.tts_first_audio)),
+            # What the caller perceives, queue wait included. The real budget.
+            ("end_of_speech_to_first_audio_ms", ms(self.end_of_speech, self.tts_first_audio)),
         ):
-            return
+            if value is not None:
+                out[key] = value
+        if self.overlapped:
+            out["overlapped"] = True
+        return out
 
+
+@dataclass
+class CallSession:
+    """One call. Owns the STT socket, the TTS socket and the dialogue state."""
+
+    loan_id: str
+    emit: Emit
+    channel: Channel = Channel.BROWSER
+    campaign_id: str | None = None
+    language: str | None = None          # None -> the borrower's stored preference
+    correlation_id: str = field(default_factory=lambda: f"{uuid.uuid4()}@demo.local")
+
+    # runtime
+    call_id: str = ""
+    state: State = State.IDLE
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    bot_lines: list[str] = field(default_factory=list)
+    violation_tags: list[str] = field(default_factory=list)
+    turn_latencies: list[dict[str, float]] = field(default_factory=list)
+    disposition: Disposition = Disposition.INCOMPLETE
+
+    _cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    _stt: StreamingSTT | None = None
+    _tts: tts_api.StreamingTTS | None = None
+    _speech_started_at: float | None = None
+    _turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Guards the (non-re-entrant) Bulbul socket. Separate from _turn_lock because
+    # the closing line is spoken outside a turn.
+    _tts_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Set by the STT consumer on END_SPEECH, consumed by the next turn.
+    _pending_end_of_speech: float | None = None
+    _pending_overlapped: bool = False
+    # Saaras segments a single spoken utterance into several finals ("Theek hai,"
+    # / "main aath tareekh ko kar dunga"). Each one must NOT become its own LLM
+    # turn, or the bot answers half a sentence and then talks over itself.
+    _utterance_parts: list[str] = field(default_factory=list)
+    _utterance_timing: TurnTiming | None = None
+    _utterance_task: asyncio.Task | None = None
+    # Consecutive language detections, for switch hysteresis.
+    _language_votes: list[str] = field(default_factory=list)
+    _borrower_name: str = ""
+    _borrower_phone: str = ""
+    _emi_paise: int = 0
+    _in_window: bool = True
+    _closing: bool = False
+    _audio_seq: int = 0
+    _hangup_requested: bool = False
+    _forced_close: bool = False
+    _link_sent: bool = False
+    _repeats_suppressed: int = 0
+    # Normalised lines already spoken this call, for repeat suppression.
+    _spoken_norm: list[str] = field(default_factory=list)
+
+    # --- lifecycle -----------------------------------------------------------
+    async def start(self) -> None:
+        """Run the pre-call gate, create the CDR, and speak the opening line."""
         with session_scope() as s:
             borrower = get_borrower(s, self.loan_id)
             if borrower is None:
