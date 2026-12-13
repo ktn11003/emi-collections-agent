@@ -11,14 +11,17 @@ Built on **Saaras v4** (STT) · **sarvam-105b** (LLM + tools) · **Bulbul v3** (
 > one that costs the most to staff.
 > Business case: [`docs/business-writeup.md`](docs/business-writeup.md).
 
-## Demo video
+## Demo
 
-**▶ [Watch the 4-minute demo](PASTE_YOUR_LOOM_OR_DRIVE_LINK_HERE)**
+| Live call | Dashboard |
+|---|---|
+| ![Live call](docs/screenshots/live-call.png) | ![Dashboard](docs/screenshots/dashboard.png) |
 
-Shows the call list ingested with the consent/DND scrub rejecting 69 of 500 rows,
-the compliance gate refusing a call and naming the regulation, a live Hindi
-conversation with barge-in and a mid-call switch to English, the tool ledger, and
-the 100%-QA analytics exported to a spreadsheet.
+The run sheet in [`docs/demo-script.md`](docs/demo-script.md) walks through the
+call list ingested with the consent/DND scrub, the compliance gate refusing a call
+and naming the regulation, a live Hindi conversation with barge-in and a mid-call
+switch to English, the tool ledger, and the 100%-QA analytics exported to a
+spreadsheet.
 
 ## Architecture at a glance
 
