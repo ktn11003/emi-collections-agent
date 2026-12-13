@@ -143,20 +143,21 @@ python scripts/simulate_call.py --loan-id PL0098 --script dispute      # escalat
 python scripts/simulate_call.py --loan-id PL0098 --barge-in            # interruption
 ```
 
-Results on this machine, against the live API (30 July 2026):
+Results against the live API (13 December 2026):
 
 ```
 scripts/smoke_test_sarvam.py         8/8 checks passed
-  Bulbul v3 TTS (REST)               780,070 bytes, 22050 Hz, mono
-  Saaras v3 STT (REST)               694 ms · lang=hi-IN p=1.0
-  Saaras v3 STT (WebSocket)          vad=['speech_start','speech_end'] + transcript
-  Bulbul v3 TTS (WebSocket)          TTFA 409 ms · 19 chunks
-  sarvam-105b chat (streaming)       TTFT 310 ms
+  Bulbul v3 TTS (REST)               482,346 bytes, 22050 Hz, mono
+  Saaras STT (REST)                  404 ms · lang=hi-IN p=1.0
+  Saaras STT (WebSocket)             vad=['speech_start','speech_end'] + transcript
+  Bulbul v3 TTS (WebSocket)          TTFA 411 ms · 15 chunks
+  sarvam-105b chat (streaming)       TTFT 134 ms
   sarvam-105b tool calling           schedule_ptp({...}) emitted correctly
   Mayura translate en->hi            correct, amount preserved
-  Bulbul mu-law 8 kHz (telephony)    16,996 bytes for 2.12 s
+  Bulbul mu-law 8 kHz (telephony)    19,934 bytes for 2.49 s
 
-pytest                               127 passed
+simulate_call.py --script hindi      PASS · 2 barge-ins · payment link sent once
+pytest                               148 passed
 ```
 
 ---
